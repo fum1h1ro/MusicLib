@@ -29,14 +29,24 @@ def get_files(name)
   return flac_files, mp3_files
 end
 
+# SMB ボリュームでは OS は名前を NFD で返すが、Ruby の glob は NFC に直して返す。
+# NFC のパスのままだと、フォルダを列挙した直後の File.exist? が偽になることがあるので、
+# ファイルシステムに渡すパスは OS が返す形（NFD）に戻す。
+def fs_path(path)
+  path.encode('UTF8-MAC').force_encoding('UTF-8')
+end
+
 def get_files2(artist, album)
-  flac_files = FileList["#{FLAC_DIR}/#{artist}/#{album}/**/*.flac"].map { |p| escape(p) }
-  mp3_files = flac_files.map { |p| p.sub(/#{FLAC_DIR}\//, '') }.pathmap("#{MP3_DIR}/%d/%n.mp3")
+  dir = fs_path("#{FLAC_DIR}/#{artist}/#{album}")
+  # 名前を glob パターンに埋め込まず base: で渡す（[ ] { } を含む名前でも拾えるように）
+  flac_files = Dir.glob('**/*.flac', base: dir).sort.map { |p| escape(fs_path("#{dir}/#{p}")) }
+  mp3_files = flac_files.map { |p| p.sub(/#{FLAC_DIR}\//, '').pathmap("#{MP3_DIR}/%d/%n.mp3") }
   return flac_files, mp3_files
 end
 
 def get_folders(name)
-  FileList["#{FLAC_DIR}/#{name}/*"].map { |p| escape(p) }
+  dir = fs_path("#{FLAC_DIR}/#{name}")
+  Dir.glob('*', base: dir).sort.map { |p| escape(fs_path("#{dir}/#{p}")) }
 end
 
 def get_length(filename)
