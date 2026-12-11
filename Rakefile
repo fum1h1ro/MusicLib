@@ -1,43 +1,192 @@
-FLAC_DIR = 'flac'.freeze
-MP3_DIR = 'mp3'.freeze
-XLD_CMD = 'xld'.freeze
+# frozen_string_literal: true
 
-flac_files = FileList["#{FLAC_DIR}/**/*.flac"]
-mp3_files = flac_files.pathmap("#{MP3_DIR}/%-2d/%n.mp3")
-artists = FileList["#{FLAC_DIR}/*"]
+FLAC_DIR = 'flac'
+MP3_DIR = 'mp3'
+XLD_CMD = File.expand_path('~/.bin/xld')
+MP3GAIN_CMD = 'mp3gain'
+
+artists = FileList["#{FLAC_DIR}/*"].map { |p| p.pathmap('%f').unicode_normalize }
 
 task :default do
-  p flac_files.size
-  p mp3_files[0]
-  p artists
-
   print escape('hoge"hage"hige')
 end
 
+def notify(str)
+  sh %(osascript -e 'display notification "#{str}" sound name "Breeze"')
+end
 
 def escape(str)
   str.gsub(/"/, '\"')
 end
 
+def sanitize(str)
+  str.gsub(/[\s.&]/, '_')
+end
 
+def get_files(name)
+  flac_files = FileList["#{FLAC_DIR}/#{name}/**/*.flac"].map { |p| escape(p) }
+  mp3_files = flac_files.map { |p| p.sub(/#{FLAC_DIR}\//, '') }.pathmap("#{MP3_DIR}/%d/%n.mp3")
+  return flac_files, mp3_files
+end
 
+def get_files2(artist, album)
+  flac_files = FileList["#{FLAC_DIR}/#{artist}/#{album}/**/*.flac"].map { |p| escape(p) }
+  mp3_files = flac_files.map { |p| p.sub(/#{FLAC_DIR}\//, '') }.pathmap("#{MP3_DIR}/%d/%n.mp3")
+  return flac_files, mp3_files
+end
 
-desc 'Convert All Files'
-task 'convert' => mp3_files
+def get_folders(name)
+  FileList["#{FLAC_DIR}/#{name}/*"].map { |p| escape(p) }
+end
 
-artists.each do |a|
-  name = a.pathmap('%n').unicode_normalize
-  mp3_files_by_artist = mp3_files.select { |f| f =~ %r{^#{MP3_DIR}/#{name}} }
-
-  desc "Convert Folder: #{name}"
-  task "conv_#{name}" => mp3_files_by_artist
-  task "check_#{name}" do
-    p mp3_files_by_artist
+def get_length(filename)
+  case filename
+  when /\.mp3$/
+    IO.popen("mp3info -p %S \"#{filename}\"", 'r+') do |io|
+      return io.gets.to_i
+    end
+  when /\.flac$/
+    samples = 0
+    rate = 0
+    IO.popen("metaflac --show-total-samples \"#{filename}\"", 'r+') do |io|
+      samples = io.gets.to_i
+    end
+    IO.popen("metaflac --show-sample-rate \"#{filename}\"", 'r+') do |io|
+      rate = io.gets.to_i
+    end
+    samples / rate
   end
 end
 
 rule %r{^#{MP3_DIR}/.+\.mp3} => "%{^#{MP3_DIR},#{FLAC_DIR}}X.flac" do |t|
+  p t
   output_path = t.name.pathmap('%d')
   mkdir_p output_path
-  sh "#{XLD_CMD} -f mp3 -o \"#{output_path}\" \"#{escape(t.source)}\""
+  sh "#{XLD_CMD} -f mp3 --profile FlacToMp3 -o \"#{output_path}\" \"#{escape(t.source)}\""
+  sh "#{MP3GAIN_CMD} -r -c \"#{t.name}\""
 end
+
+desc "Convert All"
+task :all do
+  artists.each do |artist|
+    safename = sanitize(artist)
+    sh "rake conv2_#{safename}"
+  end
+end
+
+artists.each do |artist|
+  safename = sanitize(artist)
+
+  desc "Convert Folder: #{artist}"
+  task "conv2_#{safename}" do
+    print %(conver: #{artist}\n)
+    albums = get_folders(artist).map { |p| p.pathmap('%f') }
+    albums.each do |album|
+      print %(  -> #{album}\n)
+      flac_files, mp3_files = get_files2(artist, album)
+      #p mp3_files
+      #multitask :exec => mp3_files
+      #Rake::Task[:exec].invoke()
+
+      flac_files.zip(mp3_files).each do |pair|
+        flac = pair[0]
+        mp3 = pair[1]
+        file mp3 => flac do |t|
+          output_path = t.name.pathmap('%d')
+          mkdir_p output_path
+          sh "#{XLD_CMD} -f mp3 --profile FlacToMp3 -o \"#{output_path}\" \"#{escape(t.prerequisites[0])}\""
+          sh "#{MP3GAIN_CMD} -r -c \"#{t.name}\""
+          mp3len = get_length(mp3)
+          flaclen = get_length(flac)
+          print %(mp3:#{mp3len}sec\nflac:#{flaclen}sec\n)
+        end
+        Rake::FileTask[mp3].invoke
+      end
+    end
+    # sh %Q^terminal-notifier -title "flac convert" -message "convert #{safename} completed!" -sound Glass^
+    notify("convert #{safename} completed!")
+  end
+end
+
+desc "Sync"
+task :sync do
+  sh "rclone sync mp3 akamai:music-flac/mp3 --verbose -i"
+end
+
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#
+#artists.each do |a|
+#  name = a.pathmap('%f').unicode_normalize
+#  safename = sanitize(name)
+#
+#  desc "Convert Folder: #{name}"
+#  task "conv_#{safename}" do
+#    _, mp3_files = get_files(name)
+#    p mp3_files
+#    multitask :exec => mp3_files
+#    Rake::Task[:exec].invoke()
+#    sh %Q^terminal-notifier -title "flac convert" -message "convert #{safename} completed!" -sound Glass^
+#  end
+#  desc "Validate Folder: #{name}"
+#  multitask "validate_#{safename}" do
+#    flac_files, mp3_files = get_files(name)
+#    flac_files.size.times do |idx|
+#      mp3len = get_length(mp3_files[idx])
+#      flaclen = get_length(flac_files[idx])
+#      if (mp3len - flaclen).abs > 1
+#        print("#{flac_files[idx]} #{flaclen} x #{mp3_files[idx]} #{mp3len}\n")
+#      end
+#    end
+#  end
+#  task "check_#{safename}" do
+#    flac_files, mp3_files = get_files(name)
+#    flac_files.size.times do |idx|
+#      print("#{flac_files[idx]}\n #{mp3_files[idx]}\n")
+#      print("#{get_length(mp3_files[idx])} #{get_length(flac_files[idx])}\n")
+#    end
+#  end
+#  task "gain_#{safename}" do
+#    _, mp3_files = get_files(name)
+#    mp3_files.each do |f|
+#      sh "#{MP3GAIN_CMD} -r -c \"#{f}\""
+#    end
+#  end
+#end
+#
+#
+#desc "convert all"
+#task :all do
+#  artists.each do |a|
+#    name = a.pathmap('%f').unicode_normalize
+#    safename = sanitize(name)
+#    sh "rake conv_#{safename}"
+#  end
+#end
+#
+#task :gain_all do
+#  artists.each do |a|
+#    name = a.pathmap('%f').unicode_normalize
+#    safename = sanitize(name)
+#    sh "rake gain_#{safename}"
+#  end
+#end
+#
+#desc "不正なファイルがないかチェックする"
+#task :validate do
+#  bad_flac = FileList["#{MP3_DIR}/**/*.flac"]
+#  if bad_flac.size > 0
+#    p bad_flac
+#  end
+#  bad_mp3 = FileList["#{FLAC_DIR}/**/*.mp3"]
+#  if bad_mp3.size > 0
+#    p bad_mp3
+#  end
+#end
