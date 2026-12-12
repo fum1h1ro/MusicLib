@@ -4,6 +4,7 @@ FLAC_DIR = 'flac'
 MP3_DIR = 'mp3'
 XLD_CMD = File.expand_path('~/.bin/xld')
 MP3GAIN_CMD = 'mp3gain'
+FIND_CMD = '/usr/bin/find'
 
 artists = FileList["#{FLAC_DIR}/*"].map { |p| p.pathmap('%f').unicode_normalize }
 
@@ -49,6 +50,38 @@ def get_folders(name)
   Dir.glob('*', base: dir).sort.map { |p| escape(fs_path("#{dir}/#{p}")) }
 end
 
+# dir 以下の *.ext を「dir からの相対パス（拡張子なし）」の一覧で返す。
+# Ruby の glob ではなく find で列挙する。OS が返す名前をそのまま受け取るので、
+# glob が取りこぼした曲もここには現れる。
+def find_tracks(dir, ext)
+  out = IO.popen([FIND_CMD, dir, '-type', 'f', '-name', "*.#{ext}", '-print0'], &:read)
+  fail "find に失敗しました: #{dir}" unless $?.success?
+
+  track_names(out.force_encoding('UTF-8').split("\0"), dir, ext)
+end
+
+# パスの一覧を「dir からの相対パス（拡張子なし）」に揃える。NFC に寄せて比べられるようにする。
+def track_names(paths, dir, ext)
+  prefix = "#{dir}/".unicode_normalize
+  paths.map { |p| p.unicode_normalize.delete_prefix(prefix).delete_suffix(".#{ext}") }
+end
+
+# 変換漏れの検出。実在する FLAC・この Rakefile が拾った FLAC・実在する MP3 の
+# 3 つの数が揃わなければエラーにする。
+def verify_counts(artist, picked_flacs)
+  flac_dir = fs_path("#{FLAC_DIR}/#{artist}")
+  mp3_dir = fs_path("#{MP3_DIR}/#{artist}")
+  flac = find_tracks(flac_dir, 'flac')
+  mp3 = File.directory?(mp3_dir) ? find_tracks(mp3_dir, 'mp3') : []
+  picked = track_names(picked_flacs, flac_dir, 'flac')
+  return if flac.size == picked.size && flac.size == mp3.size
+
+  detail = { '拾えなかった FLAC' => flac - picked, 'MP3 が無い FLAC' => flac - mp3, 'FLAC が無い MP3' => mp3 - flac }
+           .reject { |_, names| names.empty? }
+           .map { |label, names| "\n  #{label}: #{names.first(5).join(' / ')}#{' ほか' if names.size > 5}" }
+  fail "数が合いません: #{artist}（FLAC #{flac.size} / 拾えた FLAC #{picked.size} / MP3 #{mp3.size}）#{detail.join}"
+end
+
 def get_length(filename)
   case filename
   when /\.mp3$/
@@ -90,10 +123,12 @@ artists.each do |artist|
   desc "Convert Folder: #{artist}"
   task "conv2_#{safename}" do
     print %(conver: #{artist}\n)
+    picked = []
     albums = get_folders(artist).map { |p| p.pathmap('%f') }
     albums.each do |album|
       print %(  -> #{album}\n)
       flac_files, mp3_files = get_files2(artist, album)
+      picked.concat(flac_files)
       #p mp3_files
       #multitask :exec => mp3_files
       #Rake::Task[:exec].invoke()
@@ -113,6 +148,7 @@ artists.each do |artist|
         Rake::FileTask[mp3].invoke
       end
     end
+    verify_counts(artist, picked)
     # sh %Q^terminal-notifier -title "flac convert" -message "convert #{safename} completed!" -sound Glass^
     notify("convert #{safename} completed!")
   end
